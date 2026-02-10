@@ -217,6 +217,19 @@ class MollieObject
     {
         static::$order = wc_get_order($order_id);
 
+        // Track all payment IDs so webhooks for older payments can still find this order
+        $previousPaymentId = static::$order->get_meta('_mollie_payment_id', true);
+        if ($previousPaymentId && $previousPaymentId !== static::$paymentId) {
+            $allPaymentIds = static::$order->get_meta('_mollie_payment_ids', true);
+            if (!is_array($allPaymentIds)) {
+                $allPaymentIds = [];
+            }
+            if (!in_array($previousPaymentId, $allPaymentIds, true)) {
+                $allPaymentIds[] = $previousPaymentId;
+            }
+            static::$order->update_meta_data('_mollie_payment_ids', $allPaymentIds);
+        }
+
         static::$order->update_meta_data('_mollie_order_id', $this->data->id);
         static::$order->set_transaction_id($this->data->id);
         static::$order->update_meta_data('_mollie_payment_id', static::$paymentId);

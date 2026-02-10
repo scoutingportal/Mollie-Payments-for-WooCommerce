@@ -94,8 +94,14 @@ class RestApi
                 'meta_value' => $transactionID,
             ]);
             if (! $orders) {
-                $this->logger->debug(__METHOD__ . ': No orders found in mollie meta for transaction ID: ' . $transactionID);
-                return new \WP_REST_Response(null, 200);
+                // Fallback: search in historical payment IDs (for older payments that were superseded)
+                $this->logger->debug(__METHOD__ . ': No orders found in mollie meta, searching in _mollie_payment_ids for: ' . $transactionID);
+                $orders = wc_get_orders(['limit' => 2, 'meta_key' => '_mollie_payment_ids', 'meta_compare' => 'LIKE', 'meta_value' => $transactionID]);
+                if (! $orders) {
+                    $this->logger->debug(__METHOD__ . ': No orders found in mollie meta for transaction ID: ' . $transactionID);
+                    return new \WP_REST_Response(null, 200);
+                }
+                $this->logger->debug(__METHOD__ . ': Order found via _mollie_payment_ids for transaction ID: ' . $transactionID);
             }
         }
 
@@ -104,7 +110,7 @@ class RestApi
             return new \WP_REST_Response(null, 200);
         }
 
-        $this->mollieOrderService->doPaymentForOrder($orders[0]);
+        $this->mollieOrderService->doPaymentForOrder($orders[0], $transactionID);
 
         return new \WP_REST_Response(null, 200);
     }

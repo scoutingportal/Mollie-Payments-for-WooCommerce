@@ -106,9 +106,16 @@ class MollieOrderService
                 'meta_compare' => '=',
                 'meta_value' => $transactionID,
             ]);
-            if (! $orders) {
-                $this->logger->debug(__METHOD__ . ': No orders found in mollie meta for transaction ID: ' . $transactionID);
-                return;
+            if (empty($orders)) {
+                // Fallback: search in historical payment IDs (for older payments that were superseded)
+                $this->logger->debug(__METHOD__ . ": Searching in _mollie_payment_ids for: {$transactionID}");
+                $orders = wc_get_orders(['limit' => 2, 'meta_key' => '_mollie_payment_ids', 'meta_compare' => 'LIKE', 'meta_value' => $transactionID]);
+                if (empty($orders)) {
+                    $this->httpResponse->setHttpResponseCode(404);
+                    $this->logger->debug(__METHOD__ . ": No orders found for transaction ID: {$transactionID}");
+                    return;
+                }
+                $this->logger->debug(__METHOD__ . ": Order found via _mollie_payment_ids for transaction ID: {$transactionID}");
             }
         }
 
@@ -131,7 +138,7 @@ class MollieOrderService
             return;
         }
 
-        if (!$this->doPaymentForOrder($order)) {
+        if (!$this->doPaymentForOrder($order, $transactionID)) {
             $this->httpResponse->setHttpResponseCode(400);
         };
         // Status 200
@@ -166,9 +173,10 @@ class MollieOrderService
      * Processes the payment for a given WooCommerce order.
      *
      * @param \WC_Order $order The order object for which the payment is being processed.
+     * @param string $webhookTransactionId Optional transaction ID from webhook to process a specific payment.
      * @return bool Returns true if the payment was successfully processed, false otherwise.
      */
-    public function doPaymentForOrder(\WC_Order $order): bool
+    public function doPaymentForOrder(\WC_Order $order, string $webhookTransactionId = ''): bool
     {
         $gateway = wc_get_payment_gateway_by_order($order);
         if (!$gateway || !mollieWooCommerceIsMollieGateway($gateway->id)) {
@@ -177,7 +185,14 @@ class MollieOrderService
         $this->setGateway($gateway);
 
         $test_mode = $this->data->getActiveMolliePaymentMode($order->get_id()) === 'test';
-        $payment_object_id = $order->get_transaction_id();
+        // Use the webhook transaction ID if provided (to handle older payments that were superseded)
+        $payment_object_id = '';
+        if ($webhookTransactionId) {
+            $payment_object_id = $webhookTransactionId;
+        }
+        if (!$payment_object_id) {
+            $payment_object_id = $order->get_transaction_id();
+        }
         if (!$payment_object_id) {
             $payment_object_id = $order->get_meta('_mollie_order_id');
         }

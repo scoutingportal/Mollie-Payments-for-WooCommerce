@@ -82,6 +82,23 @@ class MolliePayment extends MollieObject
         self::$paymentId = $this->getMolliePaymentIdFromPaymentObject();
         self::$customerId = $this->getMollieCustomerIdFromPaymentObject();
         self::$order = wc_get_order($orderId);
+        
+        // Track previous payment ID BEFORE overwriting it
+        // (parent::setActiveMolliePaymentForOrders also tracks, but this child
+        // overwrites _mollie_payment_id and saves first, so the parent would
+        // read the already-overwritten value and miss the old one)
+        $previousPaymentId = self::$order->get_meta('_mollie_payment_id', true);
+        if ($previousPaymentId && $previousPaymentId !== $this->data->id) {
+            $allPaymentIds = self::$order->get_meta('_mollie_payment_ids', true);
+            if (!is_array($allPaymentIds)) {
+                $allPaymentIds = [];
+            }
+            if (!in_array($previousPaymentId, $allPaymentIds, true)) {
+                $allPaymentIds[] = $previousPaymentId;
+            }
+            self::$order->update_meta_data('_mollie_payment_ids', $allPaymentIds);
+        }
+        
         self::$order->set_transaction_id($this->data->id);
         self::$order->update_meta_data('_mollie_payment_id', $this->data->id);
         self::$order->save();
@@ -171,6 +188,26 @@ class MolliePayment extends MollieObject
 
             // WooCommerce 2.2.0 has the option to store the Payment transaction id.
             $order->payment_complete($payment->id);
+
+            // Update the stored Mollie payment ID to the actual paid payment
+            // (may differ from stored ID if customer had multiple payment attempts)
+            $currentMolliePaymentId = $order->get_meta('_mollie_payment_id', true);
+            if ($currentMolliePaymentId && $currentMolliePaymentId !== $payment->id) {
+                $this->logger->debug(__METHOD__ . ' Updating _mollie_payment_id from ' . $currentMolliePaymentId . ' to paid payment ' . $payment->id . ' for order ' . $orderId);
+                // Save the displaced payment ID in the historical list
+                $allPaymentIds = $order->get_meta('_mollie_payment_ids', true);
+                if (!is_array($allPaymentIds)) {
+                    $allPaymentIds = [];
+                }
+                if (!in_array($currentMolliePaymentId, $allPaymentIds, true)) {
+                    $allPaymentIds[] = $currentMolliePaymentId;
+                }
+                $order->update_meta_data('_mollie_payment_ids', $allPaymentIds);
+                $order->update_meta_data('_mollie_payment_id', $payment->id);
+                // Also update _mollie_order_id (confusingly named, contains payment ID in Payments API mode)
+                $order->update_meta_data('_mollie_order_id', $payment->id);
+                $order->save();
+            }
 
             // Add messages to log
             $this->logger->debug(
@@ -335,11 +372,31 @@ class MolliePayment extends MollieObject
         // Add messages to log
         $this->logger->debug(__METHOD__ . ' called for order ' . $orderId);
 
+        // if the status is Completed|Refunded|Cancelled  DONT change the status to failed
+        if ($this->isFinalOrderStatus($order)) {
+            $this->logger->debug(__METHOD__ . ' called for order ' . $orderId . ' has final status. Nothing to be done');
+            return;
+        }
+        
+        // Check that this order has not been marked paid already (e.g. Processing status for digital orders)
+        if (!$order->needs_payment()) {
+            $this->logger->debug(__METHOD__ . ' called for order ' . $orderId . ', not processed because the order is already paid.');
+            return;
+        }
+
         // Get current gateway
         $gateway = wc_get_payment_gateway_by_order($order);
 
+        // What status does the user want to give orders with cancelled payments?
+        $settingsHelper = $this->settingsHelper;
+        $orderStatusCancelledPayments = $settingsHelper->getOrderStatusCancelledPayments();
+
         // New order status
-        $newOrderStatus = SharedDataDictionary::STATUS_FAILED;
+        if ($orderStatusCancelledPayments === 'pending' || $orderStatusCancelledPayments === null) {
+            $newOrderStatus = SharedDataDictionary::STATUS_PENDING;
+        } elseif ($orderStatusCancelledPayments === 'cancelled') {
+            $newOrderStatus = SharedDataDictionary::STATUS_CANCELLED;
+        }
 
         // Overwrite plugin-wide
         $newOrderStatus = apply_filters($this->pluginId . '_order_status_failed', $newOrderStatus);
@@ -357,6 +414,9 @@ class MolliePayment extends MollieObject
             $paymentMethodTitle,
             $payment
         );
+        
+        // Remove (old) cancelled payments from this order
+        $this->unsetCancelledMolliePaymentId($orderId);
 
         if (isset($payment->details->failureReason)) {
             $this->logger->debug(__METHOD__ . ' called for order ' . $orderId . ' and payment ' . $payment->id . ', regular payment failed because of ' . esc_attr($payment->details->failureReason) . '.');
@@ -377,6 +437,12 @@ class MolliePayment extends MollieObject
 
         // Add messages to log
         $this->logger->debug(__METHOD__ . ' called for order ' . $orderId);
+
+        // if the status is Completed|Refunded|Cancelled  DONT change the status to expired
+        if ($this->isFinalOrderStatus($order)) {
+            $this->logger->debug(__METHOD__ . ' called for order ' . $orderId . ' has final status. Nothing to be done');
+            return;
+        }
 
         // Check that this order has not been marked paid already
         if (!$order->needs_payment()) {
@@ -403,8 +469,16 @@ class MolliePayment extends MollieObject
             return;
         }
 
+        // What status does the user want to give orders with cancelled payments?
+        $settingsHelper = $this->settingsHelper;
+        $orderStatusCancelledPayments = $settingsHelper->getOrderStatusCancelledPayments();
+
         // New order status
-        $newOrderStatus = SharedDataDictionary::STATUS_CANCELLED;
+        if ($orderStatusCancelledPayments === 'pending' || $orderStatusCancelledPayments === null) {
+            $newOrderStatus = SharedDataDictionary::STATUS_PENDING;
+        } elseif ($orderStatusCancelledPayments === 'cancelled') {
+            $newOrderStatus = SharedDataDictionary::STATUS_CANCELLED;
+        }
         //Get current gateway
         $gateway = wc_get_payment_gateway_by_order($order);
         // Overwrite plugin-wide
